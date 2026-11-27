@@ -1,0 +1,169 @@
+---
+title: "Which HRV metric tracks subjective stress best?"
+date: today
+format:
+  html:
+    toc: true
+    code-fold: true
+execute:
+  warning: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+library(tidyverse)
+
+hrv_metrics <- c("AVNN", "SDNN", "RMSSD", "pNN20", "pNN50")
+min_bins    <- 10   # minimum complete pairs required per participant
+```
+
+## Background
+
+Thirty bins of 60 s per participant (15-min team game). Subjective stress was
+rated retrospectively 0–10 per bin by watching the replay. HRV metrics were
+already quality-filtered, so the data are unbalanced.
+
+Because observations are nested within participants, we do **not** pool all
+rows into a single correlation. Instead:
+
+1. Per-participant correlations (Spearman + Pearson) for each metric.
+2. Aggregate across participants with Fisher z.
+3. Cross-check with a linear mixed model per metric.
+
+::: {.callout-note}
+The HRV columns are already standardized (z-like) values, so
+between-participant level differences are not the focus; correlations are
+computed within participant.
+:::
+
+## Data coverage
+
+```{r}
+#| label: coverage
+dat <- read_csv("Team task_60s.csv", show_col_types = FALSE) |>
+  rename(participant = `Participant Number`, bin = `Bin Index`, stress = `Subjective Stress`)
+
+coverage <- dat |>
+  filter(if_all(all_of(hrv_metrics), complete.cases)) |>
+  count(participant, name = "n_bins")
+coverage
+```
+
+## Per-participant correlations
+
+```{r}
+#| label: cors
+safe_cor <- function(x, y, method) {
+  ok <- complete.cases(x, y)
+  if (sum(ok) < min_bins || sd(x[ok]) == 0 || sd(y[ok]) == 0) return(NA_real_)
+  cor(x[ok], y[ok], method = method)
+}
+
+cors <- dat |>
+  group_by(participant) |>
+  summarise(
+    across(all_of(hrv_metrics), \(x) safe_cor(x, stress, "spearman"), .names = "{.col}_rho"),
+    across(all_of(hrv_metrics), \(x) safe_cor(x, stress, "pearson"),  .names = "{.col}_r"),
+    .groups = "drop"
+  )
+
+cors |>
+  select(participant, ends_with("_rho")) |>
+  mutate(across(where(is.numeric), \(x) round(x, 2)))
+```
+
+```{r}
+#| label: fig-cors
+#| fig-cap: "Per-participant Spearman correlations between each HRV metric and subjective stress."
+cors |>
+  select(participant, ends_with("_rho")) |>
+  pivot_longer(-participant, names_to = "metric", values_to = "rho") |>
+  mutate(metric = str_remove(metric, "_rho$")) |>
+  ggplot(aes(metric, factor(participant), fill = rho)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = sprintf("%.2f", rho)), size = 3) +
+  scale_fill_gradient2(limits = c(-1, 1), name = "Spearman ρ") +
+  labs(x = NULL, y = "Participant") +
+  theme_minimal()
+```
+
+Correlations flip sign across participants (e.g., AVNN: −0.61 for P9 but
++0.41 for P13), which is consistent with a near-zero average effect rather
+than an underpowered consistent one.
+
+## Fisher-z aggregation
+
+```{r}
+#| label: fisher
+fisher <- cors |>
+  pivot_longer(-participant, names_to = "metric_raw", values_to = "est") |>
+  mutate(
+    metric = str_remove(metric_raw, "_rho$|_r$"),
+    method = if_else(str_detect(metric_raw, "_rho$"), "Spearman", "Pearson")
+  ) |>
+  filter(!is.na(est)) |>
+  group_by(metric, method) |>
+  summarise(
+    n_part  = n(),
+    mean_r  = tanh(mean(atanh(est))),
+    sd_r    = sd(atanh(est)),
+    t_stat  = mean(atanh(est)) / (sd(atanh(est)) / sqrt(n())),
+    df      = n_part - 1,
+    p_value = 2 * pt(-abs(t_stat), df),
+    .groups = "drop"
+  ) |>
+  arrange(method, desc(mean_r)) |>
+  mutate(across(where(is.numeric), \(x) round(x, 3)))
+fisher
+```
+
+Positive r means HRV rises with stress. The only nominally significant result
+is SDNN under Pearson (r = −0.152, p = .031), but this does not survive any
+multiplicity consideration across the 10 tests, and its Spearman counterpart
+is non-significant — treat it as noise.
+
+## Cross-check: linear mixed models
+
+```{r}
+#| label: mixed
+library(lme4)
+
+mixed_res <- map_dfr(hrv_metrics, function(m) {
+  d <- drop_na(dat, participant, stress, all_of(m))
+  fit <- lmer(as.formula(paste("stress ~", m, "+ (1 | participant)")), data = d)
+  s   <- summary(fit)$coefficients
+  tibble(
+    metric = m,
+    n_obs  = nrow(d),
+    beta   = s[2, 1],
+    se     = s[2, 2],
+    t_stat = s[2, 3],
+    AIC    = AIC(fit)
+  )
+}) |>
+  mutate(across(where(is.numeric), \(x) round(x, 3)))
+mixed_res
+```
+
+All fixed effects have |t| < 2, consistent with the correlation results.
+
+## Interpretation
+
+No HRV metric tracks the retrospective stress ratings reliably in this sample
+(n = 12 participants; P11 and P14 absent, presumably dropped in quality
+filtering). Directionally, the HRV metrics trend negative (higher HRV ↔ lower
+stress), which is physiologically sensible, just not detectable here.
+
+Things worth checking before concluding:
+
+- **Timing alignment:** HRV was measured live, stress was rated
+  retrospectively — a 1-bin lag (stress ~ HRV from the previous bin) may fit
+  better than the contemporaneous one.
+- **Standardization:** the HRV columns appear already z-transformed, but
+  per-participant means aren't zero (e.g., P4's AVNN averages ≈ +6), so they
+  may be standardized against a baseline rather than the session. Worth
+  confirming, since it affects any between-person comparisons.
+- **Retrospective rating dynamics:** P3's ratings drift from 10 down to 0.5
+  monotonically, which could be a replay-position artifact rather than stress
+  dynamics.
